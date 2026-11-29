@@ -4,17 +4,21 @@
 ung220z.py —— UNG220Z / Unionman 中国移动网关 凭据提取工具
 
 流程
-  1. 询问网关地址、普通账户、密码
-  2. 补全 http://<ip>/usr=<user>&psw=<pass>&cmd=1&telnet.gch 并发送给浏览器，开启 Telnet
-  3. 走 Telnet 通道登录（全程不建立 Web 会话，避免把管理页锁死）
-  4. 解密配置库，提取全部凭据
-  5. 按 [HH:MM:SS] TAG 格式打印日志，并落盘
+  1. 询问网关地址
+  2. 自动识别固件家族（中兴 .gch / 烽火 / 华为 / 九联 HSAN），不在支持范围则提示退出
+  3. 按家族分发到对应引擎：
+       中兴 → telnet.gch 开 Telnet → Telnet 登录 → sidbg 解密 → 提凭据
+       烽火 → telnetenable.cgi?key=<MAC> → admin/Fh@<MAC后6位> → show admin_pwd
+       华为 → 探测 /cu.html 与 / → 登录 → 尝试开 Telnet
+       九联 → HSAN webcmcc 引擎（DH 会话密钥）
+  4. 按 [HH:MM:SS] TAG 格式打印日志，并落盘
 
 用法
   python3 ung220z.py
   python3 ung220z.py -i 192.168.1.1 -u user -p 'xxxx' --no-browser
 """
 import argparse
+import base64
 import getpass
 import html as html_mod
 import http.cookiejar
@@ -61,6 +65,20 @@ def pad(s, width):
 # ─────────────────────────────── HTTP ───────────────────────────────
 _CHARSET_RE = re.compile(r"charset=([A-Za-z0-9_-]+)", re.I)
 
+class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
+    """拒绝跨主机重定向，避免把带凭据的 URL 转发到第三方。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old = urllib.parse.urlparse(req.full_url)
+        new = urllib.parse.urlparse(newurl)
+        if (new.scheme, new.hostname, new.port) != (old.scheme, old.hostname, old.port):
+            raise urllib.error.HTTPError(
+                newurl, code, "拒绝跨主机重定向（可能泄露凭据）", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_SameHostRedirect)
+
 
 def _decode(raw, ctype=""):
     """光猫页面常为 GBK：先按响应头 charset，再 utf-8 → gbk → gb18030 回退。"""
@@ -80,9 +98,12 @@ def _decode(raw, ctype=""):
 def http_get(url, timeout=8):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 Chrome/120"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _OPENER.open(req, timeout=timeout) as r:
             return _decode(r.read(), r.headers.get("Content-Type", ""))
     except urllib.error.HTTPError as e:
+        if "重定向" in str(getattr(e, "msg", "")):
+            log("WARN", "已拦截跨主机重定向（可能把凭据转发到第三方）")
+            return ""
         # 部分固件用 4xx 返回正常页面，body 依然有效
         return _decode(e.read() or b"", (e.headers or {}).get("Content-Type", ""))
 
@@ -92,7 +113,7 @@ def http_post(url, data, timeout=8):
                                  headers={"User-Agent": "Mozilla/5.0 Chrome/120",
                                           "Referer": url})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _OPENER.open(req, timeout=timeout) as r:
             return r.status, _decode(r.read(), r.headers.get("Content-Type", ""))
     except urllib.error.HTTPError as e:
         return e.code, _decode(e.read() or b"", (e.headers or {}).get("Content-Type", ""))
@@ -151,7 +172,7 @@ def unlock_web(ip, tn):
     return False
 
 
-def enable_telnet(ip, user, pw, open_browser=True):
+def enable_telnet(ip, user, pw, open_browser=True, timeout=8):
     base = "http://%s/" % ip
     # 口令里的 % & # ? + 空格 必须先百分号编码，否则服务器会返回 400 Bad Request
     # （社区实测：aDm8H%MdA 必须写成 aDm8H%25MdA）
@@ -172,7 +193,7 @@ def enable_telnet(ip, user, pw, open_browser=True):
     missing = False
     for url in variants:
         try:
-            body = http_get(url)
+            body = http_get(url, timeout=timeout)
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 missing = True
@@ -448,7 +469,8 @@ class WebSession:
     def __init__(self, ip):
         self.base = "http://%s/" % ip
         self.cj = http.cookiejar.CookieJar()
-        self.op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cj))
+        self.op = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.cj), _SameHostRedirect)
         self.op.addheaders = [("User-Agent", "Mozilla/5.0 Chrome/120"), ("Referer", self.base)]
 
     def get(self, path, timeout=8):
@@ -544,6 +566,111 @@ def telnet_any(ip, pairs, port=23, timeout=8):
     return None
 
 
+
+# ─────────────────── 家族识别与分发 ───────────────────
+FAMILY_LABELS = {
+    "zte": "中兴（.gch / webFac）",
+    "fiberhome": "烽火（FiberHome）",
+    "huawei": "华为（ssmp / CtcApp）",
+    "hsan": "九联（HSAN webcmcc）",
+}
+
+
+def detect_family(ip, timeout=8):
+    """探测设备固件家族，返回 (family, 说明)。"""
+    ports = [p for p in (80, 8080) if probe_port(ip, p, timeout)]
+    if not ports:
+        return "unknown", "80/8080 均不可达"
+
+    texts = []
+    for port in ports:
+        try:
+            texts.append((port, http_get("http://%s:%d/" % (ip, port), timeout=timeout).lower()))
+        except Exception as e:
+            log("DEBUG", ":%d 首页读取失败: %s" % (port, e))
+    joined = " ".join(t for _, t in texts)
+
+    if "getpage.gch" in joined or "frm_logintoken" in joined:
+        return "zte", "中兴 .gch 框架"
+    if "fiberhome" in joined or "telnetenable.cgi" in joined:
+        return "fiberhome", "烽火 FiberHome"
+    if "boaform" in joined or "webcmcc" in joined:
+        return "hsan", "九联 HSAN webcmcc"
+    if "ssmp" in joined or "cu.html" in joined:
+        return "huawei", "华为 ssmp / CtcApp"
+    if "cgi-bin/luci" in joined and 8080 in ports:
+        return "zte", "天翼网关 LuCI，原生界面在 8080"
+    return "unknown", "未匹配已知框架"
+
+
+def run_fiberhome(ip, a):
+    try:
+        from ontkit import fiberhome
+    except ImportError:
+        log("WARN", "缺少 ontkit 目录，无法处理烽火设备")
+        return 8
+    try:
+        mac = input("② 光猫 MAC（背面标签，如 AA:BB:CC:DD:EE:FF）: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        log("WARN", "未读取到 MAC，退出")
+        return 1
+    if not mac:
+        log("WARN", "未提供 MAC，退出")
+        return 1
+    try:
+        name, pwd = fiberhome.FiberHome(ip, 8080).run(mac) or (None, None)
+    except Exception as e:
+        log("WARN", "烽火流程异常：%s" % e)
+        return 1
+    if pwd:
+        log("DATA", "超管账号 %s / %s" % (name or "telecomadmin", pwd))
+        return 0
+    return 4
+
+
+def run_huawei(ip, a):
+    try:
+        from ontkit import huawei
+    except ImportError:
+        log("WARN", "缺少 ontkit 目录，无法处理华为设备")
+        return 8
+    w = huawei.HuaweiWeb(ip)
+    try:
+        w.fingerprint()
+        entry, kind = w.detect_entry()
+    except Exception as e:
+        log("WARN", "华为设备探测失败：%s" % e)
+        return 1
+    got = None
+    if a.user and a.password and w.login(a.user, a.password, entry) == "ok":
+        got = (a.user, a.password, entry)
+    if not got:
+        got = w.try_default_accounts()
+    if got:
+        log("DATA", "可用账号 %s / %s（入口 %s）" % got)
+        return 0
+    log("WARN", "华为流程未成功；联通定制版请试 http://%s/cu.html" % ip)
+    return 4
+
+
+def run_hsan(ip, a):
+    try:
+        import ung953h1
+    except ImportError:
+        log("WARN", "缺少 ung953h1.py，无法处理 HSAN 设备")
+        return 8
+    log("INFO", "使用 HSAN webcmcc 引擎（DH 会话密钥）")
+    old = sys.argv
+    try:
+        sys.argv = ["ung953h1.py", "-i", ip]
+        return ung953h1.main()
+    except Exception as e:
+        log("WARN", "HSAN 流程异常：%s" % e)
+        return 1
+    finally:
+        sys.argv = old
+
+
 # ─────────────────────────────── 主流程 ───────────────────────────────
 
 
@@ -582,6 +709,28 @@ def main():
         print(flush=True)
 
         ip = (a.ip or "").strip() or input("① 光猫地址 [192.168.1.1]: ").strip() or "192.168.1.1"
+        log("INFO", "会话开始  目标=%s" % ip)
+        log("INFO", "日志文件 %s" % os.path.abspath(logfile))
+
+        # ── 先识别家族，再决定走哪个引擎 ──
+        fam, detail = detect_family(ip, a.timeout)
+        log("DATA", "设备家族 → %s（%s）" % (fam, detail))
+
+        if fam == "unknown":
+            log("WARN", "目前不支持该设备：未识别出固件家族")
+            log("HINT", "可能是路由器、机顶盒，或非常规定制的光猫固件")
+            log("HINT", "进一步定位：python3 -m ontkit probe -H %s" % ip)
+            return 9
+
+        if fam == "fiberhome":
+            return run_fiberhome(ip, a)
+        if fam == "huawei":
+            return run_huawei(ip, a)
+        if fam == "hsan":
+            return run_hsan(ip, a)
+
+        # ── 中兴 .gch：继续原有流程 ──
+        log("INFO", "使用中兴 .gch 引擎")
         user = (a.user or "").strip() or input("② 用户名 [user]: ").strip() or "user"
 
         if a.password:
@@ -598,8 +747,7 @@ def main():
             print("\n没有输入密码，已退出。密码印在光猫背面的贴纸上。")
             return 1
 
-        log("INFO", "会话开始  目标=%s  账户=%s" % (ip, user))
-        log("INFO", "日志文件 %s" % os.path.abspath(logfile))
+        log("INFO", "账户=%s" % user)
 
         if not probe_port(ip, 80, a.timeout):
             log("PROBE", "TCP 80/%s → closed" % ip)

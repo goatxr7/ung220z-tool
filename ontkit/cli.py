@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """命令行入口：probe / zte / huawei。"""
 import argparse
+import os
 import re
 import socket
 import sys
@@ -55,6 +56,12 @@ def cmd_probe(a):
             verdict.append("unionman")
         if "fiberhome" in low or "fhdata" in low:
             verdict.append("fiberhome")
+        if "cgi-bin/luci" in low or "luci-static" in low:
+            verdict.append("luci")
+            log("DATA", "  特征：LuCI（电信天翼网关常见，原生界面多在 8080）")
+        if "mini web server" in low and "zte" in low:
+            verdict.append("zte(mini)")
+            log("DATA", "  特征：中兴 Mini web server（可能无 telnet.gch）")
         try:
             wf, wst = h.post("/webFac", "SendSq.gch", raw=False)
             log("DATA", "  /webFac → %s" % wst)
@@ -71,6 +78,12 @@ def cmd_probe(a):
     elif any("fiberhome" in v for v in verdict):
         family = "fiberhome"
     log("INFO", "判定家族：%s" % family)
+    if "luci" in verdict:
+        log("HINT", "这是电信天翼网关的 LuCI 界面，中兴原生界面通常在 :8080：")
+        log("HINT", "  python3 -m ontkit zte -H %s -p 8080 -u useradmin" % a.host)
+        return 0
+    if "zte(mini)" in verdict and family == "unknown":
+        log("WARN", "中兴 Mini web server 但没有 .gch 特征，可能是不带 telnet.gch 的定制固件")
     if family == "unknown":
         log("WARN", "未匹配到已知光猫框架：可能是路由器、或非常规定制的固件")
         log("INFO", "可以手工试一遍：python3 -m ontkit zte -H %s -p 8080 --mode factory" % a.host)
@@ -84,6 +97,8 @@ def cmd_zte(a):
     from . import zte_factory, zte_web
 
     log("INFO", "中兴系流程  目标 %s:%d" % (a.host, a.port))
+    if a.mode in ("factory", "both") and a.factory_pass == "nE7jA%5m":
+        log("WARN", "正在使用厂商默认工厂口令；若设备已改，请用 --factory-pass 或环境变量 UNG220Z_FACTORY_PASS")
 
     telnet_user = telnet_pw = None
     if a.mode in ("factory", "both"):
@@ -110,9 +125,20 @@ def cmd_zte(a):
     if telnet_user and a.enable_telnet:
         try:
             zte_factory.enable_permanent_telnet(a.host, telnet_user, telnet_pw, a.telnet_port)
-            log("INFO", "已写入 TelnetCfg（root/Zte521，开机自启）")
+            log("INFO", "已固化 TelnetCfg（重启后仍可用，且不会被 OLT 关闭）")
         except Exception as e:
             log("WARN", "永久 Telnet 失败：%s" % e)
+
+    if a.set_admin and telnet_user:
+        user_part, _, pass_part = a.set_admin.partition(":")
+        if not user_part or not pass_part:
+            log("WARN", "--set-admin 格式应为 USER:PASS")
+        else:
+            try:
+                zte_factory.set_super_admin(a.host, telnet_user, telnet_pw,
+                                            user_part, pass_part, a.telnet_port)
+            except Exception as e:
+                log("WARN", "设置超管失败：%s" % e)
 
     if telnet_user and a.extract:
         t = Telnet(a.host, a.telnet_port)
@@ -152,15 +178,25 @@ def cmd_huawei(a):
     log("INFO", "华为系流程  目标 %s:%d" % (a.host, a.port))
     w = huawei.HuaweiWeb(a.host, a.port)
     w.fingerprint()
+    entry, kind = w.detect_entry()
 
     got = None
     if a.user and a.password:
-        if w.login(a.user, a.password):
-            got = (a.user, a.password)
+        res = w.login(a.user, a.password, entry)
+        if res == "denied_entry":
+            other = "/" if entry == "/cu.html" else "/cu.html"
+            log("INFO", "该账号不允许从 %s 登录，换 %s 再试一次" % (entry, other))
+            res = w.login(a.user, a.password, other)
+            if res == "ok":
+                entry = other
+        if res == "ok":
+            got = (a.user, a.password, entry)
     if not got and a.mode in ("web", "both"):
         got = w.try_default_accounts()
     if not got:
         log("WARN", "Web 未登录成功，后续步骤可能受限")
+        log("HINT", "联通系超管入口是 http://%s/cu.html（/ 是普通用户页），默认 CUAdmin/CUAdmin" % a.host)
+        log("HINT", "若超管口令被改且设备未注册，可用普通账号执行「恢复默认配置」回到出厂口令")
 
     if a.mode in ("web", "both"):
         w.enable_telnet()
@@ -194,6 +230,16 @@ def _local_macs():
                 continue
     except ImportError:
         pass          # Windows / macOS 没有 fcntl
+    if not macs and sys.platform == "win32":
+        try:
+            import subprocess
+            out = subprocess.check_output(["getmac", "/fo", "csv", "/nh"], text=True, stderr=subprocess.DEVNULL)
+            for m in re.findall(r"([0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5})", out):
+                b = bytes.fromhex(m.replace("-", ""))
+                if b != b"\x00" * 6 and b not in macs:
+                    macs.append(b)
+        except Exception:
+            pass
     if not macs:
         try:
             import uuid
@@ -221,13 +267,19 @@ def main(argv=None):
     z.add_argument("-p", "--port", type=int, default=8080)
     z.add_argument("-u", "--user", default="user", help="Web 普通账号")
     z.add_argument("-P", "--password", default="", help="Web 密码")
-    z.add_argument("--factory-user", default="telecomadmin")
-    z.add_argument("--factory-pass", default="nE7jA%5m")
+    z.add_argument("--factory-user",
+                   default=os.environ.get("UNG220Z_FACTORY_USER", "telecomadmin"),
+                   help="工厂模式账号（默认 telecomadmin，可用 UNG220Z_FACTORY_USER 覆盖）")
+    z.add_argument("--factory-pass",
+                   default=os.environ.get("UNG220Z_FACTORY_PASS", "nE7jA%5m"),
+                   help="工厂模式口令（厂商默认值，可用 UNG220Z_FACTORY_PASS 覆盖）")
     z.add_argument("--mode", choices=["factory", "web", "both"], default="both")
     z.add_argument("--limit", type=int, default=0)
     z.add_argument("--telnet-port", type=int, default=23)
     z.add_argument("--enable-telnet", action="store_true", help="写入 TelnetCfg 使 Telnet 自启")
     z.add_argument("--extract", action="store_true", help="解密配置并提取凭据")
+    z.add_argument("--set-admin", metavar="USER:PASS",
+                   help="把超管账号（DevAuthInfo 0）改为指定值，会改变设备凭据")
     z.set_defaults(func=cmd_zte)
 
     fh = sub.add_parser("fiberhome", help="烽火系：用 MAC 开 Telnet 并读超密")

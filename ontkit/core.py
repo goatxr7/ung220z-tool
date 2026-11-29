@@ -5,6 +5,7 @@ import re
 import select
 import socket
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -32,6 +33,18 @@ def log(tag, msg):
     print("[%s] %-6s %s" % (time.strftime("%H:%M:%S"), tag, msg), flush=True)
 
 
+class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
+    """拒绝跨主机重定向，避免把带凭据的 URL 转发到第三方。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old = urllib.parse.urlparse(req.full_url)
+        new = urllib.parse.urlparse(newurl)
+        if (new.scheme, new.hostname, new.port) != (old.scheme, old.hostname, old.port):
+            raise urllib.error.HTTPError(
+                newurl, code, "拒绝跨主机重定向（可能泄露凭据）", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class Http:
     """带 Cookie 的极简 HTTP 会话。"""
 
@@ -39,15 +52,25 @@ class Http:
         self.base = base.rstrip("/")
         self.timeout = timeout
         self.cj = http.cookiejar.CookieJar()
-        self.op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cj))
+        self.op = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.cj), _SameHostRedirect)
         self.op.addheaders = [("User-Agent", UA), ("Referer", self.base + "/")]
 
     def get(self, path, raw=False):
-        with self.op.open(self.base + path, timeout=self.timeout) as r:
-            data = r.read()
+        try:
+            with self.op.open(self.base + path, timeout=self.timeout) as r:
+                data = r.read()
+                if raw:
+                    return data, r.status
+                return decode_body(data, r.headers.get("Content-Type", "")), r.status
+        except urllib.error.HTTPError as e:
+            if "重定向" in str(getattr(e, "msg", "")):
+                log("WARN", "已拦截跨主机重定向（可能把凭据转发到第三方）")
+                return (b"" if raw else ""), e.code
+            data = e.read() or b""
             if raw:
-                return data, r.status
-            return decode_body(data, r.headers.get("Content-Type", "")), r.status
+                return data, e.code
+            return decode_body(data, (e.headers or {}).get("Content-Type", "")), e.code
 
     def post(self, path, body, raw=False, ctype=None):
         if isinstance(body, str):
@@ -55,11 +78,20 @@ class Http:
         req = urllib.request.Request(self.base + path, data=body)
         if ctype:
             req.add_header("Content-Type", ctype)
-        with self.op.open(req, timeout=self.timeout) as r:
-            data = r.read()
+        try:
+            with self.op.open(req, timeout=self.timeout) as r:
+                data = r.read()
+                if raw:
+                    return data, r.status
+                return decode_body(data, r.headers.get("Content-Type", "")), r.status
+        except urllib.error.HTTPError as e:
+            if "重定向" in str(getattr(e, "msg", "")):
+                log("WARN", "已拦截跨主机重定向（可能把凭据转发到第三方）")
+                return (b"" if raw else ""), e.code
+            data = e.read() or b""
             if raw:
-                return data, r.status
-            return decode_body(data, r.headers.get("Content-Type", "")), r.status
+                return data, e.code
+            return decode_body(data, (e.headers or {}).get("Content-Type", "")), e.code
 
     def post_form(self, path, data):
         return self.post(path, urllib.parse.urlencode(data), ctype="application/x-www-form-urlencoded")

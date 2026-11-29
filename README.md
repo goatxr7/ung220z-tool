@@ -12,10 +12,25 @@
 
 这类光猫的 Web 管理页基于 `.gch` CGI 框架，登录口令由 TR-069 定期轮换，普通用户拿到的密码往往几天就失效。本工具走 Telnet 通道，直接读取设备配置库，拿到**当下有效**的全部凭据。
 
+## 运行方式
+
+| 平台 | 方式 |
+|---|---|
+| Windows | 双击 `dist/windows/run.bat`；或运行 `dist/windows/build_exe.bat` 打包成 exe |
+| Arch / LainOS | `dist/linux/run.sh`（会自动检查 python 与 openssl） |
+| Linux / macOS | `python3 ung220z.py`，或 `dist/linux/run.sh` |
+| Android | 用 Termux 直接跑（见 `dist/android/README.md`）；或按 Chaquopy 方案自行打包 APK |
+
+打包说明：PyInstaller 不能跨平台编译，所以没有现成的 `.exe` 提交在仓库里；
+`build_exe.bat` 需要在 Windows 上执行一次，产物是 `dist\ung220z.exe`。
+
 ## 目录结构
 
 ```
-ung220z.py          # 主脚本：UNG220Z 一键提权 + 提凭据
+ung220z.py          # 主脚本：自动识别家族 + 分发
+dist/               # 打包产物
+├── windows/        #   run.bat / build_exe.bat / 说明
+└── android/        #   Termux 与 Chaquopy 方案说明
 ontkit/             # 多厂商适配包
 ├── cli.py          #   probe / zte / huawei 三个子命令
 ├── zte_factory.py  #   中兴 webFac 工厂模式（AES-ECB 协议）
@@ -24,6 +39,38 @@ ontkit/             # 多厂商适配包
 └── core.py         #   HTTP 会话 + Telnet 客户端
 models/             # 按型号的入口脚本（自动补默认端口）
 ├── ung853h.py  h3_2.py  g7615.py  hs8145x6.py  b866l1.py
+```
+
+## 一条命令搞定：自动识别 + 分发
+
+现在只需要跑 `ung220z.py`，它会先探测固件家族，再调用对应引擎：
+
+```bash
+python3 ung220z.py
+```
+
+```
+① 光猫地址 [192.168.1.1]:
+[..] DATA   设备家族 → zte（中兴 .gch 框架）
+[..] INFO   使用中兴 .gch 引擎
+② 用户名 [user]:
+③ 密码（输入时不显示）
+```
+
+| 识别结果 | 走的引擎 | 需要输入 |
+|---|---|---|
+| `zte` | `telnet.gch` → Telnet → `sidbg` 解密 | 用户名 + 密码 |
+| `fiberhome` | `telnetenable.cgi?key=<MAC>` → `admin/Fh@<MAC后6位>` | MAC |
+| `huawei` | 探测 `/cu.html` 与 `/` → 登录 | 可选，不填走默认口令表 |
+| `hsan` | HSAN webcmcc 引擎（DH 会话密钥） | 无 |
+| `unknown` | **不处理** | — |
+
+识别不出家族时直接退出（退出码 9）：
+
+```
+[..] DATA   设备家族 → unknown（未匹配已知框架）
+[..] WARN   目前不支持该设备：未识别出固件家族
+[..] HINT   进一步定位：python3 -m ontkit probe -H 192.168.1.1
 ```
 
 ## 工作流程
@@ -177,6 +224,73 @@ http://<光猫IP>/getpage.gch?pid=1002&nextpage=tele_sec_tserver_t.gch
 
 设备通常 3 次失败进入延时校验，**停止重试**，静默等待 10~30 分钟。
 
+## 华为 / 联通定制版：`/cu.html`
+
+issue #18 对联通 WO-27s（EchoLife HG8321R，V3R016C10S138）的实测结论：
+
+| 事实 | 说明 |
+|---|---|
+| 两个登录页 | `/` 是「用户账户」，`/cu.html` 是「管理员账户」 |
+| `当前用户不允许登录` | **不是口令错误**，是账号不允许从这个入口登录 |
+| 联通默认超管 | `CUAdmin / CUAdmin`，在 `/cu.html` 上 |
+| 登录算法 | POST `/asp/GetRandCount.asp` 取 token → `PassWord=base64(明文)` + 字段 `x.X_HW_Token` → 提交 `/login.cgi` |
+| 成败判定 | `login.cgi` 成功/失败都可能返回同一个 `Waiting...` 跳转页（530 字节），**必须看受保护页是否可读** |
+| 管理员改密 | 该固件 Web 层没有入口，只能装维/TR-069 下发 |
+
+脚本已按这些结论实现：先探测 `/cu.html` 与 `/` 的页面文案决定入口，
+把「当前用户不允许登录」单独识别为入口错误（不计入失败次数），
+并用 `/CtcApp/preindex.asp` 是否可读来判断登录是否真的成功。
+
+**兜底**：若超管口令已被改、设备又未注册，可用普通账号在
+`管理 → 设备管理 → 恢复默认配置` 复位（约 65 秒重启，私有配置丢失、Telnet 关闭）。
+
+## 中兴系固化 Telnet（以 G7611V2 为例）
+
+恩山 G7611V2 实测（广西移动，`V3.0.6P2T1`）的完整命令集，已内置到
+`ontkit zte --enable-telnet`：
+
+```
+sendcmd 1 DB set TelnetCfg 0 Lan_Enable 1
+sendcmd 1 DB set TelnetCfg 0 TSLan_UName <用户>
+sendcmd 1 DB set TelnetCfg 0 TSLan_UPwd  <口令>
+sendcmd 1 DB set TelnetCfg 0 Max_Con_Num 99
+sendcmd 1 DB set TelnetCfg 0 ExitTime 999999
+sendcmd 1 DB set TelnetCfg 0 CloseServerTime 9999999
+sendcmd 1 DB set TelnetCfg 0 Lan_EnableAfterOlt 1
+sendcmd 1 DB set TelnetCfg 0 InitSecLvl 3
+sendcmd 1 DB save
+```
+
+```bash
+python3 models/g7611v2.py -H 192.168.1.1 --mode factory --enable-telnet
+```
+
+只设 `Lan_Enable` 是不够的——`ExitTime` / `CloseServerTime` / `Lan_EnableAfterOlt`
+不设，重启或 OLT 下发后 Telnet 又会被关掉。
+
+改超管账号（会改变设备凭据，先记录原值）：
+
+```bash
+python3 models/g7611v2.py -H 192.168.1.1 --mode factory --set-admin 'CMCCAdmin:aDm8H%MdA'
+```
+
+对应 `sendcmd 1 DB set DevAuthInfo 0 User/Pass` + `sendcmd 1 DB save`。
+
+## 安全说明
+
+本工具会在你的设备上执行命令，因此对输入和网络行为做了几处约束：
+
+| 风险 | 处理 |
+|---|---|
+| 拼进设备 shell 的参数（Telnet 用户名/口令、`--set-admin`）被注入 `; & \| $ ` 等字符 | 只接受 `[A-Za-z0-9._%#@!^*()+=-]`，长度 1~64，不符直接报错 |
+| 设备返回 302 指向第三方，把 URL 里的口令带出去 | 只允许同主机重定向，跨主机直接拦截并告警 |
+| 日志文件含明文口令 | 以 `0600` 创建；`.gitignore` 排除 `*.log` |
+| 设备上残留解密后的配置 | `finally` 中 `rm -f /tmp/debug-decry-cfg` |
+| 反复试错被锁账号 | 华为/中兴登录尝试上限 3 次，超限即停 |
+
+已知但不处理：`--set-admin` 会修改设备凭据且不可回滚，属于使用者主动行为；`crack_root`
+会调用 `openssl passwd`，口令短暂出现在进程参数里（本机 root 可见）。
+
 ## 修复记录
 
 ### v1.2
@@ -242,6 +356,15 @@ http://<光猫IP>/getpage.gch?pid=1002&nextpage=tele_sec_tserver_t.gch
 | HG6042A1 | 📄 公开案例 | **烽火**：`/cgi-bin/telnetenable.cgi?telnetenable=1&key=<MAC>`，登录 `admin/Fh@<MAC后6位>`，`load_cli factory` → `show admin_pwd` | [阿凡博客](https://blog.iafan.com/post-6.html) |
 | GM232 | 📄 公开案例 | `telnet.gch` **必须把 `%` 编码成 `%25`**；Telnet 口令在 `config.bin` 备份里（RouterPassView 搜 `TS_UPwd`） | [萝卜头论坛](https://bbs.luobotou.org/forum.php?mod=viewthread&tid=49623) |
 | UNP720Z | ⚠️ 未验证 | 仅知 `telnet.gch` 成功但 Telnet 账号不同 | issue 反馈 |
+| ZXHN F7615UV3b | ⚠️ 未验证 | 中兴，联通定制 | `models/f7615uv3b.py` |
+| ZXHN F673AV9a | ⚠️ 未验证 | 中兴，移动定制 | `models/f673av9a.py` |
+| ZXHN F650 | ⚠️ 未验证 | 中兴，天翼网关（80 LuCI / 8080 原生） | `models/f650.py` |
+| ZXHN G7611V2 | ⚠️ 未验证 | 中兴 FTTR | `models/g7611v2.py` |
+| GS3202 | ⚠️ 未验证 | 中兴 + 吉比特（移动） | `models/gs3202.py` |
+| 烽火 HG6543C1 | 📄 公开案例 | 烽火，`telnetenable.cgi?key=<MAC>` | `models/hg6543c1.py` |
+| 九联 UNG953H-S | 📄 公开案例 | HSAN webcmcc，DH 会话密钥 | `models/ung953h_s.py` |
+| 创维 DT741-csf | ❌ 未知 | 家族未确认，先 probe | `models/dt741_csf.py` |
+| 联通 SG631V | ❌ 未知 | 无公开资料，先 probe | `models/sg631v.py` |
 | SK-D740L | ❌ 无资料 | 仅知 23 端口未开 | issue 反馈 |
 
 ### 关于 `%` 的坑（重要）
